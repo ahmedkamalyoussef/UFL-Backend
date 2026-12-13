@@ -61,7 +61,9 @@ class FootballSyncService {
         }
 
         let syncedCount = 0;
+        const liveExternalIds = new Set();
         for (const dto of fixtureDTOs) {
+            liveExternalIds.add(dto.externalId);
             const compMeta = Object.values(competitions_1.SUPPORTED_COMPETITIONS).find((c) => `comp-${c.code.toLowerCase()}` === dto.competitionId || c.code === dto.competitionId);
             if (!compMeta || !(0, competitions_1.isSupportedCompetition)(compMeta.code)) {
                 continue; // Reject non-supported competition fixtures
@@ -117,12 +119,42 @@ class FootballSyncService {
             }
             syncedCount++;
         }
+
+        // If checking LIVE matches, verify any previously LIVE/HALFTIME matches that are no longer in liveDTOs
+        if (status === 'LIVE' || status === 'HALFTIME') {
+            const staleLiveFixtures = await models_1.Fixture.findAll({
+                where: {
+                    status: { [sequelize_1.Op.in]: ['LIVE', 'HALFTIME'] },
+                    externalId: { [sequelize_1.Op.notIn]: Array.from(liveExternalIds) },
+                },
+            });
+            for (const stale of staleLiveFixtures) {
+                try {
+                    const freshFixture = await provider.getFixture(stale.externalId.toString());
+                    if (freshFixture) {
+                        await stale.update({
+                            status: freshFixture.status,
+                            homeScore: freshFixture.homeScore,
+                            awayScore: freshFixture.awayScore,
+                            elapsed: freshFixture.elapsed,
+                        });
+                        console.log(`[Sync Engine] Fixture ${stale.id} (ext: ${stale.externalId}) transitioned from LIVE to ${freshFixture.status}`);
+                    }
+                } catch (e) {
+                    console.error(`[Sync Engine] Error checking ended fixture ${stale.id}:`, e.message || e);
+                }
+            }
+        }
+
         return syncedCount;
     }
     /**
      * Synchronizes events and statistics for active live fixtures, triggering room cancellation for unfilled/cancelled games
      */
     static async syncLiveFixtures() {
+        // 1. First sync live fixtures from API provider (updates status, scores, elapsed minutes)
+        await this.syncFixtures(undefined, 'LIVE');
+
         const liveFixtures = await models_1.Fixture.findAll({
             where: {
                 status: { [sequelize_1.Op.in]: ['LIVE', 'HALFTIME', 'SCHEDULED'] },
@@ -130,13 +162,13 @@ class FootballSyncService {
         });
         let updatedCount = 0;
         for (const fixture of liveFixtures) {
-            // 1. Sync Events & Statistics if fixture is LIVE or HALFTIME
+            // 2. Sync Events & Statistics if fixture is LIVE or HALFTIME
             if (fixture.status === 'LIVE' || fixture.status === 'HALFTIME') {
                 await this.syncFixtureEvents(fixture.id);
                 await this.syncPlayerStatistics(fixture.id);
                 updatedCount++;
             }
-            // 2. Unfilled Room Check: Match started (LIVE) but UFL Game room has < 4 participants -> CANCEL & REFUND
+            // 3. Unfilled Room Check: Match started (LIVE) but UFL Game room has < 4 participants -> CANCEL & REFUND
             const uflGames = await models_1.Game.findAll({
                 where: { fixtureId: fixture.id, status: { [sequelize_1.Op.notIn]: ['CANCELLED', 'FINISHED'] } },
                 include: [{ model: models_1.GameParticipant, as: 'participants' }],
